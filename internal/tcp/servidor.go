@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"time"
+	"vumbora/internal/blockchain"
 	"vumbora/internal/dominio"
 	"vumbora/internal/roteamento"
 )
@@ -30,6 +31,7 @@ type Response struct {
 type Server struct {
 	addr string
 	m    *roteamento.GerenciadorCaronas
+	bc   *blockchain.NoBlockchain
 }
 
 // apelido do servidor tcp.new
@@ -144,6 +146,9 @@ func (srv *Server) NovoMuxREST() *http.ServeMux {
 			EmpresaID: srv.m.EmpresaID(),
 		})
 	})
+	if srv.bc != nil {
+		srv.bc.RegistrarRotasHTTP(mux)
+	}
 	return mux
 
 }
@@ -241,36 +246,42 @@ func (srv *Server) handle(conn net.Conn) {
 			itinerarios := srv.m.BuscarItinerarios(payload.Origem, payload.Destino, dt)
 			resBytes, _ := json.Marshal(itinerarios)
 			srv.reply(conn, Response{Ok: true, Msg: "busca concluida", Res: resBytes})
+
 		case "RESERVAR":
 			var payload struct {
-				CaronaID     string `json:"caronaid"`
-				ItinerarioID string `json:"itinerarioid"`
-				Origem       string `json:"origem"`
-				Destino      string `json:"destino"`
-				PassageiroID string `json:"passageiroid"`
+				CaronaID     string                `json:"caronaid"`
+				ItinerarioID string                `json:"itinerarioid"`
+				Origem       string                `json:"origem"`
+				Destino      string                `json:"destino"`
+				PassageiroID string                `json:"passageiroid"`
+				TxEscrow     *blockchain.Transacao `json:"tx_escrow,omitempty"`
 			}
 			//valida o formato e tipagem dos dados
 			if err := json.Unmarshal(request.Data, &payload); err != nil {
 				srv.reply(conn, Response{Ok: false, Msg: "dados da reserva invalido"})
-				continue //nao derruba a conexao, apenas rejeita o pacote
+				continue
 			}
 			idAlvo := payload.CaronaID
 			if idAlvo == "" {
 				idAlvo = payload.ItinerarioID
 			}
+			ok, msg := srv.m.ReservarComEscrow(idAlvo, payload.Origem, payload.Destino, payload.PassageiroID, payload.TxEscrow)
+			srv.reply(conn, Response{Ok: ok, Msg: msg})
 			if srv.m.Reservar(idAlvo, payload.Origem, payload.Destino, payload.PassageiroID) {
 				srv.reply(conn, Response{Ok: true, Msg: "reserva confirmada"})
 			} else { // verificação para inpedir do motorista fazer reserva em assento indisponivel
 				srv.reply(conn, Response{Ok: false, Msg: "assento indisponivel"})
 			}
+
 		case "PUBLICAR":
 			//struct anonima, mapear o json vindo do cliente
 			var p struct {
-				MotoristaID string   `json:"motoristaid"`
-				Data        string   `json:"data"`
-				Preco       float64  `json:"preco"`
-				Assentos    int      `json:"assentos"`
-				Rota        []string `json:"rota"`
+				MotoristaID     string   `json:"motoristaid"`
+				MotoristaPubKey string   `json:"motoristapubkey"`
+				Data            string   `json:"data"`
+				Preco           float64  `json:"preco"`
+				Assentos        int      `json:"assentos"`
+				Rota            []string `json:"rota"`
 			}
 			if err := json.Unmarshal(request.Data, &p); err != nil {
 				srv.reply(conn, Response{Ok: false, Msg: "dados invalidos"})
@@ -293,6 +304,7 @@ func (srv *Server) handle(conn net.Conn) {
 			}
 			c := dominio.Carona{
 				MotoristaID:         p.MotoristaID,
+				MotoristaPubKey:     p.MotoristaPubKey,
 				DataPartida:         dt,
 				ValorPorTrecho:      p.Preco,
 				AssentosDisponiveis: p.Assentos,
@@ -367,6 +379,158 @@ func (srv *Server) handle(conn net.Conn) {
 			} else {
 				srv.reply(conn, Response{Ok: false, Msg: "reserva nao encontrada"})
 			}
+		case "EMITIRCREDITO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				DestinoPubKey string `json:"destinopubkey"`
+				ValorCentavos int64  `json:"valorcentavos"`
+				Motivo        string `json:"motivo"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: "dados de credito invalidos"})
+				continue
+			}
+			bloco, err := srv.bc.EmitirCreditoComoValidador(p.DestinoPubKey, p.ValorCentavos, p.Motivo)
+			if err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: err.Error()})
+				continue
+			}
+			resBytes, _ := json.Marshal(bloco)
+			srv.reply(conn, Response{Ok: true, Msg: "creditos emitidos no ledger", Res: resBytes})
+
+		case "SALDO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				PubKey string `json:"pubkey"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil || p.PubKey == "" {
+				srv.reply(conn, Response{Ok: false, Msg: "pubkey obrigatoria"})
+				continue
+			}
+			conta := srv.bc.Cadeia().ConsultarConta(p.PubKey)
+			resBytes, _ := json.Marshal(conta)
+			srv.reply(conn, Response{Ok: true, Msg: "consulta de saldo realizada", Res: resBytes})
+
+		case "CONCLUIR_VIAGEM", "AVALIAR", "OCORRENCIA":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var tx blockchain.Transacao
+			if err := json.Unmarshal(request.Data, &tx); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: "transacao assinada invalida"})
+				continue
+			}
+			bloco, err := srv.bc.SubmeterTransacao(tx)
+			if err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: err.Error()})
+				continue
+			}
+			resBytes, _ := json.Marshal(bloco)
+			srv.reply(conn, Response{Ok: true, Msg: fmt.Sprintf("operacao %s selada no bloco %d", request.Op, bloco.Indice), Res: resBytes})
+
+		case "CANCELAR_ITINERARIO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				Tx           blockchain.Transacao `json:"tx"`
+				PassageiroID string               `json:"passageiroid"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: "dados de cancelamento invalidos"})
+				continue
+			}
+			var payCanc blockchain.PayloadCancelarItinerario
+			if err := json.Unmarshal(p.Tx.Payload, &payCanc); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: "payload de cancelamento invalido"})
+				continue
+			}
+			// Consulta trechos antes do cancelamento para liberar assentos apos consenso
+			itinAntes, existe := srv.bc.Cadeia().ConsultarItinerario(payCanc.ItinerarioID)
+			bloco, err := srv.bc.SubmeterTransacao(p.Tx)
+			if err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: err.Error()})
+				continue
+			}
+			if existe && p.PassageiroID != "" {
+				for _, tr := range itinAntes.Trechos {
+					_ = srv.m.CancelarReserva(tr.CaronaID, tr.Origem, tr.Destino, p.PassageiroID)
+				}
+			}
+			resBytes, _ := json.Marshal(bloco)
+			srv.reply(conn, Response{Ok: true, Msg: fmt.Sprintf("cancelamento aplicado pela rede no bloco %d", bloco.Indice), Res: resBytes})
+
+		case "REPUTACAO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				PubKey string `json:"pubkey"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil || p.PubKey == "" {
+				srv.reply(conn, Response{Ok: false, Msg: "pubkey obrigatoria"})
+				continue
+			}
+			regs := srv.bc.Cadeia().ConsultarReputacao(p.PubKey)
+			resBytes, _ := json.Marshal(regs)
+			srv.reply(conn, Response{Ok: true, Msg: "reputacao consultada", Res: resBytes})
+
+		case "AUDITAR_ITINERARIO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				ItinerarioID string `json:"itinerarioid"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil || p.ItinerarioID == "" {
+				srv.reply(conn, Response{Ok: false, Msg: "itinerarioid obrigatorio"})
+				continue
+			}
+			itin, ok := srv.bc.Cadeia().ConsultarItinerario(p.ItinerarioID)
+			if !ok {
+				srv.reply(conn, Response{Ok: false, Msg: "itinerario nao encontrado no ledger"})
+				continue
+			}
+			resBytes, _ := json.Marshal(itin)
+			srv.reply(conn, Response{Ok: true, Msg: "auditoria de itinerario concluida", Res: resBytes})
+
+		case "AUDITARCADEIA":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			cadeia := srv.bc.Cadeia().ObterCadeia()
+			resBytes, _ := json.Marshal(cadeia)
+			srv.reply(conn, Response{Ok: true, Msg: fmt.Sprintf("cadeia com %d blocos", len(cadeia)), Res: resBytes})
+
+		case "ADULTERARDEMO":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				IndiceBloco    uint64 `json:"indicebloco"`
+				RecalcularHash bool   `json:"recalcularhash"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: "parametros invalidos"})
+				continue
+			}
+			if err := srv.bc.Cadeia().AdulterarHistoricoLocal(p.IndiceBloco, p.RecalcularHash); err != nil {
+				srv.reply(conn, Response{Ok: false, Msg: err.Error()})
+				continue
+			}
+			srv.reply(conn, Response{Ok: true, Msg: fmt.Sprintf("bloco %d adulterado localmente (demo)", p.IndiceBloco)})
 		case "PING":
 			srv.reply(conn, Response{Ok: true, Msg: "PONG"})
 		default:
@@ -377,4 +541,10 @@ func (srv *Server) handle(conn net.Conn) {
 	if err := scanner.Err(); err != nil {
 		fmt.Printf("[TCP] Erro na conexao com cliente: %v\n", err)
 	}
+}
+
+// Acopla o no da blockchain ao servidor TCP/REST
+func (srv *Server) VincularBlockchain(bc *blockchain.NoBlockchain) {
+	srv.bc = bc
+	srv.m.VincularBlockchain(bc)
 }

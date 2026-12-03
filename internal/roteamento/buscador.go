@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"vumbora/internal/blockchain"
 	"vumbora/internal/dominio"
 )
 
@@ -96,12 +97,13 @@ type MinhaViagem struct {
 }
 
 type TrechoViagem struct {
-	EmpresaID     string  `json:"empresaid"`
-	CaronaID      string  `json:"caronaid"`
-	MotoristaID   string  `json:"motoristaid"`
-	CidadeOrigem  string  `json:"cidadeorigem"`
-	CidadeDestino string  `json:"cidadedestino"`
-	Valor         float64 `json:"valor"`
+	EmpresaID       string  `json:"empresaid"`
+	CaronaID        string  `json:"caronaid"`
+	MotoristaID     string  `json:"motoristaid"`
+	MotoristaPubKey string  `json:"motoristapubkey,omitempty"`
+	CidadeOrigem    string  `json:"cidadeorigem"`
+	CidadeDestino   string  `json:"cidadedestino"`
+	Valor           float64 `json:"valor"`
 }
 
 type ItinerarioComposto struct {
@@ -149,6 +151,7 @@ type GerenciadorCaronas struct {
 	arquivoEstado string
 	peers         map[string]string // map[EmpresaID]URL_HTTP
 	httpClient    *http.Client
+	bc            *blockchain.NoBlockchain
 
 	//canais dedicados para gestão de viagens
 	//usando um para cada funcionalidade
@@ -168,7 +171,7 @@ type GerenciadorCaronas struct {
 // Criação de um construtor
 // o ponteiro * serve no Go para modificar a struct original em memoria
 func NovoGerenciador() *GerenciadorCaronas {
-	empID := os.Getenv("EMPRESA_ID")
+	empID := os.Getenv("empresaid")
 	if empID == "" {
 		empID = "EMP_A"
 	}
@@ -184,10 +187,15 @@ func NovoGerenciadorConsorcio(empresaID, arquivoEstado string, peers map[string]
 	}
 	//inicializando os canais
 	g := &GerenciadorCaronas{
-		empresaID:           empresaID,
-		arquivoEstado:       arquivoEstado,
-		peers:               peers,
-		httpClient:          &http.Client{Timeout: 1200 * time.Millisecond},
+		empresaID:     empresaID,
+		arquivoEstado: arquivoEstado,
+		peers:         peers,
+		httpClient: &http.Client{
+			Timeout: 1200 * time.Millisecond,
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		},
 		authChan:            make(chan reqAuth, 100),
 		publicarChan:        make(chan reqPublicar, 100),
 		caronasLocaisChan:   make(chan reqCaronasLocais, 100),
@@ -714,13 +722,24 @@ func (g *GerenciadorCaronas) avancarRelogio(remoto uint64) uint64 {
 // adaptado para coordenar reserva simples e composta
 // feito para aceitar o ID de carona simples ou composto, como tem no API REST
 func (g *GerenciadorCaronas) Reservar(caronaOuItinerarioID, origem, destino, passageiroID string) bool {
-	itens := g.interpretarItensReserva(caronaOuItinerarioID, origem, destino)
-	if len(itens) == 0 {
-		return false
-	}
-	return g.executar2PC(passageiroID, itens)
+	ok, _ := g.ReservarComEscrow(caronaOuItinerarioID, origem, destino, passageiroID, nil)
+	return ok
 }
 
+// executa o 2PC de assentos acoplado ao bloqueio de creditos na blockchain
+func (g *GerenciadorCaronas) ReservarComEscrow(
+	caronaOuItinerarioID, origem, destino, passageiroID string,
+	txEscrow *blockchain.Transacao,
+) (bool, string) {
+	itens := g.interpretarItensReserva(caronaOuItinerarioID, origem, destino)
+	if len(itens) == 0 {
+		return false, "itinerario invalido"
+	}
+	if g.bc != nil && txEscrow == nil {
+		return false, "transacao assinada RESERVARESCROW obrigatoria"
+	}
+	return g.executar2PC(passageiroID, itens, txEscrow)
+}
 func (g *GerenciadorCaronas) interpretarItensReserva(idBruto, origemPadrao, destinoPadrao string) []ItemReserva {
 	partes := strings.Split(idBruto, "+")
 	var itens []ItemReserva
@@ -763,7 +782,11 @@ func (g *GerenciadorCaronas) interpretarItensReserva(idBruto, origemPadrao, dest
 }
 
 // executar2PC atua como coordenador para confirmar ou abortar atomicamente o itinerario
-func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserva) bool {
+// Fase 1 trava todos os assentos em ordem canonica (anti-deadlock + Lamport)
+// Se blockchain ativa, sela a transacao RESERVARESCROW via quorum PoA
+// Qualquer recusa (saldo insuficiente, assinatura falsa, nonce/gasto duplo) aborta o 2PC
+// Fase 2 (COMMIT) efetiva os assentos em todas as empresas participantes
+func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserva, txEscrow *blockchain.Transacao) (bool, string) {
 	// Prevencao de Deadlock Distribuido
 	// ordena canonicamente os trechos por EmpresaID e CaronaID para impedir espera circular
 	// quando dois passageiros reservam os mesmos trechos em ordens distintas
@@ -773,10 +796,11 @@ func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserv
 		}
 		return itens[i].CaronaID < itens[j].CaronaID
 	})
+
 	ts := g.avancarRelogio(0)
 	txID := fmt.Sprintf("TX-%s-%d-%d", g.empresaID, ts, time.Now().UnixNano())
 
-	//fase de pre reservar
+	//fase 1 de preparar, lock distribuido com TTL e Lamport
 	for _, item := range itens {
 		reqPrep := dominio.RestPrepareRequest{
 			TxID:         txID,
@@ -796,6 +820,7 @@ func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserv
 			status, err = g.enviarPostConsorcio(item.EmpresaID, "/consorcio/reservas/preparar", reqPrep)
 			if err != nil {
 				status.Ok = false
+				status.Msg = "falha de rede na fase PREPARE"
 			} else {
 				g.avancarRelogio(status.LamportTS)
 			}
@@ -804,7 +829,22 @@ func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserv
 		if !status.Ok {
 			// qualquer recusa ou falha de rede aborta imediatamente todos os trechos
 			g.abortarTodos(txID, passageiroID, itens)
-			return false
+			if status.Msg == "" {
+				status.Msg = "assento indisponivel"
+			}
+			return false, status.Msg
+		}
+	}
+
+	// Etapa seguinte comprometimento de creditos no ledger distribuido
+	if g.bc != nil && txEscrow != nil {
+		if txEscrow.Tipo != blockchain.TxReservarEscrow {
+			g.abortarTodos(txID, passageiroID, itens)
+			return false, "tipo de transacao invalido para reserva"
+		}
+		if _, err := g.bc.SubmeterTransacao(*txEscrow); err != nil {
+			g.abortarTodos(txID, passageiroID, itens)
+			return false, fmt.Sprintf("escrow rejeitado pela blockchain: %v", err)
 		}
 	}
 
@@ -837,11 +877,11 @@ func (g *GerenciadorCaronas) executar2PC(passageiroID string, itens []ItemReserv
 		if !status.Ok {
 			// se perdeu pre-reserva por queda, desfaz inclusive o que ja comitou
 			g.abortarTodos(txID, passageiroID, itens)
-			return false
+			return false, "falha na fase COMMIT de assentos"
 		}
 	}
 
-	return true
+	return true, "reserva e escrow confirmados"
 }
 
 func (g *GerenciadorCaronas) abortarTodos(txID, passageiroID string, itens []ItemReserva) {
@@ -908,7 +948,10 @@ func (g *GerenciadorCaronas) BuscarItinerarios(origem, destino string, data time
 	chPeers := make(chan resPeer, len(g.peers))
 	for _, baseURL := range g.peers {
 		go func(url string) {
-			cliente := &http.Client{Timeout: 800 * time.Millisecond}
+			cliente := &http.Client{
+				Timeout:   800 * time.Millisecond,
+				Transport: &http.Transport{DisableKeepAlives: true},
+			}
 			r, err := cliente.Get(fmt.Sprintf("%s/consorcio/caronas?data=%s", url, dataStr))
 			if err != nil {
 				chPeers <- resPeer{ok: false}
@@ -941,13 +984,14 @@ func (g *GerenciadorCaronas) BuscarItinerarios(origem, destino string, data time
 
 // representa uma viagem continua dentro de uma mesma carona entre duas cidades.
 type pernaCarona struct {
-	EmpresaID     string
-	CaronaID      string
-	MotoristaID   string
-	CidadeOrigem  string
-	CidadeDestino string
-	Subtrechos    []TrechoViagem
-	ValorSubTotal float64
+	EmpresaID       string
+	CaronaID        string
+	MotoristaID     string
+	MotoristaPubKey string
+	CidadeOrigem    string
+	CidadeDestino   string
+	Subtrechos      []TrechoViagem
+	ValorSubTotal   float64
 }
 
 // executa Busca em Largura (BFS) para montar itinerarios diretos e compostos por multiplas conexoes (ate 4 empresas/motoristas)
@@ -974,12 +1018,13 @@ func buscarGrafoFederado(caronas []dominio.Carona, origem, destino string, data 
 					break // se um trecho intermediario estiver lotado, nao e possivel seguir adiante nesta carona
 				}
 				sub = append(sub, TrechoViagem{
-					EmpresaID:     empID,
-					CaronaID:      c.Id,
-					MotoristaID:   c.MotoristaID,
-					CidadeOrigem:  tr.CidadeOrigem,
-					CidadeDestino: tr.CidadeDestino,
-					Valor:         c.ValorPorTrecho,
+					EmpresaID:       empID,
+					CaronaID:        c.Id,
+					MotoristaID:     c.MotoristaID,
+					MotoristaPubKey: c.MotoristaPubKey,
+					CidadeOrigem:    tr.CidadeOrigem,
+					CidadeDestino:   tr.CidadeDestino,
+					Valor:           c.ValorPorTrecho,
 				})
 				soma += c.ValorPorTrecho
 
@@ -989,13 +1034,14 @@ func buscarGrafoFederado(caronas []dominio.Carona, origem, destino string, data 
 				cidDest := tr.CidadeDestino
 
 				adjacencia[cidOrig] = append(adjacencia[cidOrig], pernaCarona{
-					EmpresaID:     empID,
-					CaronaID:      c.Id,
-					MotoristaID:   c.MotoristaID,
-					CidadeOrigem:  cidOrig,
-					CidadeDestino: cidDest,
-					Subtrechos:    copiaSub,
-					ValorSubTotal: soma,
+					EmpresaID:       empID,
+					CaronaID:        c.Id,
+					MotoristaID:     c.MotoristaID,
+					MotoristaPubKey: c.MotoristaPubKey,
+					CidadeOrigem:    cidOrig,
+					CidadeDestino:   cidDest,
+					Subtrechos:      copiaSub,
+					ValorSubTotal:   soma,
 				})
 			}
 		}
@@ -1099,7 +1145,10 @@ func (g *GerenciadorCaronas) ListarPorPassageiro(passageiroID string) []MinhaVia
 
 	// Agrega tambem viagens reservadas pelo passageiro nos demais servidores do consorcio
 	for _, baseURL := range g.peers {
-		cliente := &http.Client{Timeout: 800 * time.Millisecond}
+		cliente := &http.Client{
+			Timeout:   800 * time.Millisecond,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		}
 		r, err := cliente.Get(fmt.Sprintf("%s/consorcio/caronas", baseURL))
 		if err != nil {
 			continue
@@ -1288,4 +1337,9 @@ func encontrarIndices(c dominio.Carona, origem, destino string) (int, int) {
 		}
 	}
 	return idxOrigem, idxDestino
+}
+
+// conecta o no P2P da blockchain ao gerenciador de caronas
+func (g *GerenciadorCaronas) VincularBlockchain(bc *blockchain.NoBlockchain) {
+	g.bc = bc
 }

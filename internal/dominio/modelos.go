@@ -50,6 +50,7 @@ func (p PreReserva) TemPrecedenciaSobre(outra PreReserva) bool {
 type Carona struct {
 	EmpresaID           string         `json:"empresaid"`
 	MotoristaID         string         `json:"motoristaid"`
+	MotoristaPubKey     string         `json:"motoristapubkey,omitempty"`
 	Id                  string         `json:"id"`
 	DataPartida         time.Time      `json:"datapartida"`
 	AssentosDisponiveis int            `json:"assentosdisponiveis"`
