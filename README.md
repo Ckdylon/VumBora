@@ -81,7 +81,7 @@ A confiabilidade financeira e reputacional do Vumbora não depende da honestidad
    - **Fase 1 (`PREPARE`):** trava os assentos em ordem canônica `(EmpresaID, CaronaID)` com Relógio de Lamport.
    - **Comprometimento Financeiro (`RESERVAR_ESCROW`):** submete a transação assinada pelo passageiro ao quórum da blockchain, movendo o valor total (em `int64` centavos) de `SaldoDisponivel` para `SaldoBloqueado`. Se a blockchain recusar (saldo insuficiente, assinatura inválida, gasto duplo ou perda de quórum), o coordenador dispara `ABORT` imediato liberando todos os assentos.
    - **Fase 2 (`COMMIT`):** efetiva os assentos definitivamente.
-   - **Liquidação (`CONCLUIR_VIAGEM`):** debita `SaldoBloqueado` e credita **simultaneamente** todos os motoristas de todos os trechos na mesma transição atômica — eliminando a possibilidade de repasse parcial.
+   - **Liquidação (`CONCLUIR_VIAGEM`):** debita `SaldoBloqueado` e credita **simultaneamente** todos os motoristas de todos os trechos na mesma transição atômica, eliminando a possibilidade de repasse parcial.
 4. **Regras de Cancelamento Aplicadas pela Rede:**
    A transação `CANCELAR_ITINERARIO` usa o `Timestamp` determinístico do bloco (nunca o relógio local da máquina) comparado à `DataPartida` do itinerário:
    - **Passageiro com antecedência > 24 horas:** estorno de 100% ao passageiro.
@@ -214,7 +214,7 @@ go run ./cmd/passageiro localhost:8100
 
 Cada computador executa exatamente 1 contêiner de empresa, apontando para os IPs dos demais via `URL_EMP_A`, `URL_EMP_B` e `URL_EMP_C`:
 
-**1. Descubra o IP de cada bancada com `hostname -I`** (ex.: Máquina 1 = `172.16.10.11`, Máquina 2 = `172.16.10.12`, Máquina 3 = `172.16.10.13`).
+**1. Descubra o IP de cada bancada com `hostname -I`**.
 
 **2. Suba cada nó em sua respectiva máquina:**
 
@@ -307,24 +307,3 @@ Para compilar todos os binários e verificar integridade do módulo:
 ```bash
 go build ./...
 ```
-
----
-
-## Roteiro de Demonstração ao Vivo (Arguição — Queda e Adulteração)
-
-1. **Subir os 3 nós em contêineres:** `docker compose up --build -d`.
-2. **Operação normal:** realizar recarga, publicação em `EMP_A` e `EMP_B`, reserva multi-trecho (2PC + *escrow*) e conclusão com pagamento simultâneo aos dois motoristas.
-3. **Interrupção de nó:** derrubar `EMP_C`:
-   ```bash
-   docker stop vumbora-empresa-c
-   ```
-   Realizar novas transações (ex.: avaliação ou nova reserva) em `EMP_A`/`EMP_B` comprovando operação contínua com quórum $2/3$.
-4. **Recuperação automática:** religar `EMP_C` e confirmar a sincronização da cadeia:
-   ```bash
-   docker start vumbora-empresa-c
-   curl http://localhost:8101/blockchain/cadeia
-   ```
-5. **Simulação de adulteração e rejeição automática:** executar o teste integrado ou disparar o comando `ADULTERAR_DEMO` em um nó isolado e observar nos logs dos peers honestos a mensagem `Cadeia de EMP_X REJEITADA na sincronizacao`:
-   ```bash
-   go test ./internal/tcp -run TestFluxoIntegrado2PCEscrowSplitQuedaEAdulteracao -v
-   ```
