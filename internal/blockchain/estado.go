@@ -179,6 +179,7 @@ func (e *EstadoMundial) aplicarReservarEscrow(tx Transacao, passageiro *Conta) e
 
 	e.Itinerarios[p.ItinerarioID] = &ItinerarioLedger{
 		ItinerarioID:     p.ItinerarioID,
+		PassageiroID:     p.PassageiroID,
 		PassageiroPubKey: tx.RemetentePubKey,
 		DataPartida:      p.DataPartida,
 		Trechos:          trechosCopia,

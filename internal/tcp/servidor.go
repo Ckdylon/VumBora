@@ -484,6 +484,22 @@ func (srv *Server) handle(conn net.Conn) {
 			resBytes, _ := json.Marshal(regs)
 			srv.reply(conn, Response{Ok: true, Msg: "reputacao consultada", Res: resBytes})
 
+		case "MEUS_ITINERARIOS":
+			if srv.bc == nil {
+				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})
+				continue
+			}
+			var p struct {
+				PubKey string `json:"pubkey"`
+			}
+			if err := json.Unmarshal(request.Data, &p); err != nil || p.PubKey == "" {
+				srv.reply(conn, Response{Ok: false, Msg: "pubkey obrigatoria"})
+				continue
+			}
+			lista := srv.bc.Cadeia().ListarItinerariosPorUsuario(p.PubKey)
+			resBytes, _ := json.Marshal(lista)
+			srv.reply(conn, Response{Ok: true, Msg: "itinerarios consultados", Res: resBytes})
+
 		case "AUDITAR_ITINERARIO":
 			if srv.bc == nil {
 				srv.reply(conn, Response{Ok: false, Msg: "blockchain inativa neste servidor"})

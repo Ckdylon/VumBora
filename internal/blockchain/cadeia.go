@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"vumbora/internal/cripto"
 )
@@ -86,6 +87,11 @@ type resItinerario struct {
 	existe bool
 }
 
+type reqListarItinerarios struct {
+	pubKey string
+	resp   chan []ItinerarioLedger
+}
+
 // agrupa os parametros de inicializacao do ledger de um no validador
 type ConfigCadeia struct {
 	EmpresaID     string
@@ -112,6 +118,7 @@ type Cadeia struct {
 	consultarItinChan    chan reqConsultarItinerario
 	consultarRepChan     chan reqConsultarReputacao
 	adulterarChan        chan reqAdulterar
+	listarItinsChan      chan reqListarItinerarios
 }
 
 // inicializa o Bloco Genesis ou carrega do disco validando tudo e sobe o monitorLedger
@@ -137,6 +144,7 @@ func NovaCadeia(cfg ConfigCadeia) (*Cadeia, error) {
 		consultarItinChan:    make(chan reqConsultarItinerario, 64),
 		consultarRepChan:     make(chan reqConsultarReputacao, 64),
 		adulterarChan:        make(chan reqAdulterar, 8),
+		listarItinsChan:      make(chan reqListarItinerarios, 64),
 	}
 
 	blocosIniciais, estadoInicial := c.carregarOuCriarGenesis()
@@ -358,6 +366,20 @@ func (c *Cadeia) monitorLedger(blocos []Bloco, estado *EstadoMundial) {
 			}
 			c.persistirAtomico(blocos)
 			req.resp <- nil
+
+		case req := <-c.listarItinsChan:
+			var lista []ItinerarioLedger
+			for _, it := range estado.Itinerarios {
+				if ehParticipanteItinerario(it, req.pubKey) {
+					itCopy := *it
+					itCopy.Trechos = append([]TrechoEscrow(nil), it.Trechos...)
+					lista = append(lista, itCopy)
+				}
+			}
+			sort.Slice(lista, func(i, j int) bool {
+				return lista[i].ItinerarioID < lista[j].ItinerarioID
+			})
+			req.resp <- lista
 		}
 	}
 }
@@ -501,5 +523,11 @@ func (c *Cadeia) ConsultarReputacao(pubKey string) []RegistroReputacao {
 func (c *Cadeia) AdulterarHistoricoLocal(indiceBloco uint64, recalcularHash bool) error {
 	resp := make(chan error)
 	c.adulterarChan <- reqAdulterar{indiceBloco: indiceBloco, recalcularHash: recalcularHash, resp: resp}
+	return <-resp
+}
+
+func (c *Cadeia) ListarItinerariosPorUsuario(pubKey string) []ItinerarioLedger {
+	resp := make(chan []ItinerarioLedger)
+	c.listarItinsChan <- reqListarItinerarios{pubKey: pubKey, resp: resp}
 	return <-resp
 }

@@ -89,11 +89,12 @@ type reqCancelarReserva struct {
 //retorno e rotemanto
 
 type MinhaViagem struct {
-	CaronaID string  `json:"caronaid"`
-	Origem   string  `json:"origem"`
-	Destino  string  `json:"destino"`
-	Data     string  `json:"data"`
-	Valor    float64 `json:"valor"`
+	CaronaID    string  `json:"caronaid"`
+	MotoristaID string  `json:"motoristaid"`
+	Origem      string  `json:"origem"`
+	Destino     string  `json:"destino"`
+	Data        string  `json:"data"`
+	Valor       float64 `json:"valor"`
 }
 
 type TrechoViagem struct {
@@ -1232,11 +1233,12 @@ func listarPassageiroMemoria(caronas []dominio.Carona, passageiroID string) []Mi
 			for _, p := range tr.Passageiros {
 				if p == passageiroID {
 					viagens = append(viagens, MinhaViagem{
-						CaronaID: c.Id,
-						Origem:   tr.CidadeOrigem,
-						Destino:  tr.CidadeDestino,
-						Data:     c.DataPartida.Format("02/01/2006"),
-						Valor:    c.ValorPorTrecho,
+						CaronaID:    c.Id,
+						MotoristaID: c.MotoristaID,
+						Origem:      tr.CidadeOrigem,
+						Destino:     tr.CidadeDestino,
+						Data:        c.DataPartida.Format("02/01/2006"),
+						Valor:       c.ValorPorTrecho,
 					})
 				}
 			}

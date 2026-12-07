@@ -67,7 +67,7 @@ func main() {
 	for {
 		fmt.Println("\nMENU PASSAGEIRO (" + emailPassageiro + ")")
 		fmt.Println("[1] Buscar e Reservar Carona")
-		fmt.Println("[2] Minhas Viagens")
+		fmt.Println("[2] Minhas Viagens Confirmadas")
 		fmt.Println("[3] Carteira: Saldo e Recarga de Créditos")
 		fmt.Println("[4] Concluir Viagem")
 		fmt.Println("[5] Cancelar Itinerário na Blockchain")
@@ -83,7 +83,7 @@ func main() {
 		case "1":
 			buscarEReservar(conexaoTCP, leitorTerminal, leitorRede, emailPassageiro, carteira)
 		case "2":
-			listarMinhasViagens(conexaoTCP, leitorRede, emailPassageiro)
+			listarMinhasViagens(conexaoTCP, leitorRede, emailPassageiro, carteira.PubKeyHex)
 		case "3":
 			menuCarteira(conexaoTCP, leitorTerminal, leitorRede, carteira.PubKeyHex)
 		case "4":
@@ -93,7 +93,7 @@ func main() {
 		case "6":
 			registrarReputacao(conexaoTCP, leitorTerminal, leitorRede, carteira)
 		case "7":
-			menuAuditoria(conexaoTCP, leitorTerminal, leitorRede)
+			menuAuditoria(conexaoTCP, leitorTerminal, leitorRede, carteira.PubKeyHex)
 		case "0":
 			return
 		default:
@@ -134,6 +134,80 @@ func consultarConta(conn net.Conn, out *bufio.Reader, pubKey string) (blockchain
 	return conta, nil
 }
 
+func obterMeusItinerarios(conn net.Conn, out *bufio.Reader, pubKey string) ([]blockchain.ItinerarioLedger, error) {
+	res, err := enviarRequisicao(conn, out, "MEUS_ITINERARIOS", map[string]string{"pubkey": pubKey})
+	if err != nil {
+		return nil, err
+	}
+	if !res.Ok {
+		return nil, fmt.Errorf("%s", res.Msg)
+	}
+	var lista []blockchain.ItinerarioLedger
+	_ = json.Unmarshal(res.Res, &lista)
+	return lista, nil
+}
+
+func rotuloUsuario(idLegivel, pubKey string) string {
+	curta := pubKey
+	if len(curta) > 10 {
+		curta = curta[:10] + "..."
+	}
+	if idLegivel != "" {
+		return fmt.Sprintf("%s (%s)", idLegivel, curta)
+	}
+	return curta
+}
+
+func resumoRotaItinerario(it blockchain.ItinerarioLedger) string {
+	if len(it.Trechos) == 0 {
+		return "sem trechos"
+	}
+	var partes []string
+	for _, tr := range it.Trechos {
+		partes = append(partes, fmt.Sprintf("%s->%s [%s | Mot: %s]",
+			tr.Origem, tr.Destino, tr.EmpresaID, rotuloUsuario(tr.MotoristaID, tr.MotoristaPubKey)))
+	}
+	return strings.Join(partes, " + ")
+}
+
+func selecionarItinerario(
+	conn net.Conn,
+	in, out *bufio.Reader,
+	pubKey string,
+	filtroStatus blockchain.StatusItinerario,
+	titulo string,
+) (blockchain.ItinerarioLedger, bool) {
+	todos, err := obterMeusItinerarios(conn, out, pubKey)
+	if err != nil {
+		fmt.Printf("Erro ao buscar itinerários: %v\n", err)
+		return blockchain.ItinerarioLedger{}, false
+	}
+
+	var filtrados []blockchain.ItinerarioLedger
+	for _, it := range todos {
+		if filtroStatus == "" || it.Status == filtroStatus {
+			filtrados = append(filtrados, it)
+		}
+	}
+	if len(filtrados) == 0 {
+		fmt.Println("Nenhum itinerário disponível para esta ação.")
+		return blockchain.ItinerarioLedger{}, false
+	}
+
+	fmt.Printf("\n--- %s ---\n", titulo)
+	for i, it := range filtrados {
+		fmt.Printf("[%d] %s | Status: %s | Valor: R$ %.2f\n    Trechos: %s\n",
+			i+1, it.ItinerarioID, it.Status, float64(it.ValorTotal)/100.0, resumoRotaItinerario(it))
+	}
+	fmt.Print("Escolha o número do itinerário (ou 0 para cancelar): ")
+	escStr, _ := in.ReadString('\n')
+	esc, err := strconv.Atoi(strings.TrimSpace(escStr))
+	if err != nil || esc < 1 || esc > len(filtrados) {
+		return blockchain.ItinerarioLedger{}, false
+	}
+	return filtrados[esc-1], true
+}
+
 func assinarTx(conn net.Conn, out *bufio.Reader, carteira cripto.ParChaves, tipo blockchain.TipoTransacao, payload any) (blockchain.Transacao, error) {
 	conta, err := consultarConta(conn, out, carteira.PubKeyHex)
 	if err != nil {
@@ -167,22 +241,14 @@ func autenticar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Reader) s
 		senha, _ := leitorTerminal.ReadString('\n')
 		senha = strings.TrimSpace(senha)
 
-		//json.Marshal converte uma estrutura em um array de bytes e tem um append com o delimetador \n
-		payload, _ := json.Marshal(map[string]string{
+		res, err := enviarRequisicao(conexaoTCP, leitorRede, "LOGIN", map[string]string{
 			"email": email,
 			"senha": senha,
 		})
-		req, _ := json.Marshal(MensagemRequisicao{Op: "LOGIN", Data: payload})
-		conexaoTCP.Write(append(req, '\n'))
-
-		resStr, err := leitorRede.ReadString('\n') //desserializa o evelope raiz
 		if err != nil {
 			fmt.Println("Erro de rede ao logar.")
 			continue
 		}
-
-		var res MensagemResposta
-		json.Unmarshal([]byte(resStr), &res)
 		if res.Ok {
 			fmt.Println("Acesso liberado")
 			return email
@@ -200,11 +266,11 @@ func buscarEReservar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Read
 	destino, _ := leitorTerminal.ReadString('\n')
 	destino = strings.TrimSpace(destino)
 
-	fmt.Print("Data da Partida (Dia-Mês, ex: 05-12): ")
+	fmt.Print("Data da Partida (Dia-Mês): ")
 	dataRaw, _ := leitorTerminal.ReadString('\n')
 	partes := strings.Split(strings.TrimSpace(dataRaw), "-")
 	if len(partes) != 2 {
-		fmt.Println("Use o formato DD-MM (ex: 05-12)")
+		fmt.Println("Use o formato DD-MM (ex: 10-12)")
 		return
 	}
 
@@ -240,12 +306,9 @@ func buscarEReservar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Read
 	for i, it := range itinerarios {
 		fmt.Printf("[%d] Itinerário %s | Valor Total: R$ %.2f\n", i+1, it.ItinerarioID, it.ValorTotal)
 		for _, tr := range it.Trechos {
-			pubCurta := tr.MotoristaPubKey
-			if len(pubCurta) > 12 {
-				pubCurta = pubCurta[:12] + "..."
-			}
-			fmt.Printf("    Trecho [%s - %s]: %s -> %s (R$ %.2f) | MotPubKey: %s\n",
-				tr.EmpresaID, tr.CaronaID, tr.CidadeOrigem, tr.CidadeDestino, tr.Valor, pubCurta)
+			fmt.Printf("    Trecho [%s - %s]: %s -> %s (R$ %.2f) | Motorista: %s\n",
+				tr.EmpresaID, tr.CaronaID, tr.CidadeOrigem, tr.CidadeDestino, tr.Valor,
+				rotuloUsuario(tr.MotoristaID, tr.MotoristaPubKey))
 		}
 	}
 
@@ -260,15 +323,15 @@ func buscarEReservar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Read
 	escolhido := itinerarios[escolha-1]
 	var trechosEscrow []blockchain.TrechoEscrow
 	for _, tr := range escolhido.Trechos {
-		motPub := tr.MotoristaPubKey
-		if motPub == "" {
+		if tr.MotoristaPubKey == "" {
 			fmt.Printf("Aviso: motorista %s sem PubKey registrada na carona %s.\n", tr.MotoristaID, tr.CaronaID)
 			return
 		}
 		trechosEscrow = append(trechosEscrow, blockchain.TrechoEscrow{
 			EmpresaID:       tr.EmpresaID,
 			CaronaID:        tr.CaronaID,
-			MotoristaPubKey: motPub,
+			MotoristaID:     tr.MotoristaID,
+			MotoristaPubKey: tr.MotoristaPubKey,
 			Origem:          tr.CidadeOrigem,
 			Destino:         tr.CidadeDestino,
 			ValorCentavos:   int64(math.Round(tr.Valor * 100)),
@@ -278,6 +341,7 @@ func buscarEReservar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Read
 	itinLedgerID := fmt.Sprintf("ITIN-%d", time.Now().UnixNano())
 	txEscrow, err := assinarTx(conexaoTCP, leitorRede, carteira, blockchain.TxReservarEscrow, blockchain.PayloadReservarEscrow{
 		ItinerarioID: itinLedgerID,
+		PassageiroID: email,
 		DataPartida:  dtPartida.Add(12 * time.Hour).Unix(),
 		Trechos:      trechosEscrow,
 	})
@@ -291,20 +355,20 @@ func buscarEReservar(conexaoTCP net.Conn, leitorTerminal, leitorRede *bufio.Read
 		"origem":       origem,
 		"destino":      destino,
 		"passageiroid": email,
-		"txescrow":     txEscrow,
+		"tx_escrow":    txEscrow,
 	})
 	if err != nil {
 		fmt.Printf("Erro de rede na reserva: %v\n", err)
 		return
 	}
 	if resFinal.Ok {
-		fmt.Printf("Reserva e Escrow confirmados com sucesso!\nID do Itinerário no Ledger: %s\n", itinLedgerID)
+		fmt.Printf("Reserva e Escrow confirmados com sucesso!\nItinerário salvo no ledger: %s\n", itinLedgerID)
 	} else {
 		fmt.Printf("Falha na reserva: %s\n", resFinal.Msg)
 	}
 }
 
-func listarMinhasViagens(conn net.Conn, out *bufio.Reader, email string) {
+func listarMinhasViagens(conn net.Conn, out *bufio.Reader, email, pubKey string) {
 	res, err := enviarRequisicao(conn, out, "MINHASVIAGENS", map[string]string{"passageiroid": email})
 	if err != nil || !res.Ok {
 		fmt.Printf("Erro do servidor: %v %s\n", err, res.Msg)
@@ -315,13 +379,21 @@ func listarMinhasViagens(conn net.Conn, out *bufio.Reader, email string) {
 	_ = json.Unmarshal(res.Res, &viagens)
 	if len(viagens) == 0 {
 		fmt.Println("Você ainda não tem nenhuma viagem confirmada.")
-		return
+	} else {
+		fmt.Println("\n--- MINHAS VIAGENS CONFIRMADAS (ASSENTOS) ---")
+		for _, v := range viagens {
+			fmt.Printf("• Carona %s | Motorista: %s | Data: %s | %s -> %s | Valor: R$ %.2f\n",
+				v.CaronaID, v.MotoristaID, v.Data, v.Origem, v.Destino, v.Valor)
+		}
 	}
 
-	fmt.Println("\n--- MINHAS VIAGENS CONFIRMADAS ---")
-	for _, v := range viagens {
-		fmt.Printf("• Carona %s | Data: %s | %s -> %s | Valor: R$ %.2f\n",
-			v.CaronaID, v.Data, v.Origem, v.Destino, v.Valor)
+	itins, err := obterMeusItinerarios(conn, out, pubKey)
+	if err == nil && len(itins) > 0 {
+		fmt.Println("\n--- MEUS ITINERÁRIOS NA BLOCKCHAIN ---")
+		for i, it := range itins {
+			fmt.Printf("[%d] %s | Status: %s | Total: R$ %.2f\n    %s\n",
+				i+1, it.ItinerarioID, it.Status, float64(it.ValorTotal)/100.0, resumoRotaItinerario(it))
+		}
 	}
 }
 
@@ -348,10 +420,10 @@ func menuCarteira(conn net.Conn, in, out *bufio.Reader, pubKey string) {
 		return
 	}
 
-	res, err := enviarRequisicao(conn, out, "EMITIRCREDITO", map[string]any{
-		"destinopubkey": pubKey,
-		"valorcentavos": int64(math.Round(val * 100)),
-		"motivo":        "recarga via empresa",
+	res, err := enviarRequisicao(conn, out, "EMITIR_CREDITO", map[string]any{
+		"destino_pubkey": pubKey,
+		"valor_centavos": int64(math.Round(val * 100)),
+		"motivo":         "recarga via empresa",
 	})
 	if err != nil {
 		fmt.Printf("Erro de rede: %v\n", err)
@@ -361,17 +433,19 @@ func menuCarteira(conn net.Conn, in, out *bufio.Reader, pubKey string) {
 }
 
 func concluirViagem(conn net.Conn, in, out *bufio.Reader, carteira cripto.ParChaves) {
-	fmt.Print("ID do Itinerário no Ledger (ex: ITIN-...): ")
-	itinID, _ := in.ReadString('\n')
+	itin, ok := selecionarItinerario(conn, in, out, carteira.PubKeyHex, blockchain.StatusConfirmado, "CONCLUIR VIAGEM")
+	if !ok {
+		return
+	}
 
 	tx, err := assinarTx(conn, out, carteira, blockchain.TxConcluirViagem, blockchain.PayloadConcluirViagem{
-		ItinerarioID: strings.TrimSpace(itinID),
+		ItinerarioID: itin.ItinerarioID,
 	})
 	if err != nil {
 		fmt.Printf("Erro ao assinar: %v\n", err)
 		return
 	}
-	res, err := enviarRequisicao(conn, out, "CONCLUIRVIAGEM", tx)
+	res, err := enviarRequisicao(conn, out, "CONCLUIR_VIAGEM", tx)
 	if err != nil {
 		fmt.Printf("Erro de rede: %v\n", err)
 		return
@@ -380,20 +454,23 @@ func concluirViagem(conn net.Conn, in, out *bufio.Reader, carteira cripto.ParCha
 }
 
 func cancelarItinerario(conn net.Conn, in, out *bufio.Reader, email string, carteira cripto.ParChaves) {
-	fmt.Print("ID do Itinerário no Ledger (ex: ITIN-...): ")
-	itinID, _ := in.ReadString('\n')
+	itin, ok := selecionarItinerario(conn, in, out, carteira.PubKeyHex, blockchain.StatusConfirmado, "CANCELAR ITINERÁRIO")
+	if !ok {
+		return
+	}
+
 	fmt.Print("Motivo do cancelamento: ")
 	motivo, _ := in.ReadString('\n')
 
 	tx, err := assinarTx(conn, out, carteira, blockchain.TxCancelarItinerario, blockchain.PayloadCancelarItinerario{
-		ItinerarioID: strings.TrimSpace(itinID),
+		ItinerarioID: itin.ItinerarioID,
 		Motivo:       strings.TrimSpace(motivo),
 	})
 	if err != nil {
 		fmt.Printf("Erro ao assinar: %v\n", err)
 		return
 	}
-	res, err := enviarRequisicao(conn, out, "CANCELARITINERARIO", map[string]any{
+	res, err := enviarRequisicao(conn, out, "CANCELAR_ITINERARIO", map[string]any{
 		"tx":           tx,
 		"passageiroid": email,
 	})
@@ -411,11 +488,59 @@ func registrarReputacao(conn net.Conn, in, out *bufio.Reader, carteira cripto.Pa
 	fmt.Print("Opção: ")
 	op, _ := in.ReadString('\n')
 	op = strings.TrimSpace(op)
+	if op != "1" && op != "2" && op != "3" {
+		fmt.Println("Opção inválida.")
+		return
+	}
 
-	fmt.Print("ID do Itinerário: ")
-	itinID, _ := in.ReadString('\n')
-	fmt.Print("PubKey do Motorista alvo: ")
-	alvo, _ := in.ReadString('\n')
+	filtro := blockchain.StatusItinerario("")
+	if op == "1" {
+		filtro = blockchain.StatusConcluido
+	}
+	itin, ok := selecionarItinerario(conn, in, out, carteira.PubKeyHex, filtro, "SELECIONE A VIAGEM")
+	if !ok {
+		return
+	}
+
+	// Extrai motoristas únicos com quem o passageiro efetivamente viajou neste itinerário.
+	type opcaoMotorista struct {
+		id     string
+		pubKey string
+		rota   string
+	}
+	vistos := make(map[string]bool)
+	var motoristas []opcaoMotorista
+	for _, tr := range itin.Trechos {
+		if !vistos[tr.MotoristaPubKey] {
+			vistos[tr.MotoristaPubKey] = true
+			motoristas = append(motoristas, opcaoMotorista{
+				id:     tr.MotoristaID,
+				pubKey: tr.MotoristaPubKey,
+				rota:   fmt.Sprintf("%s -> %s (%s)", tr.Origem, tr.Destino, tr.EmpresaID),
+			})
+		}
+	}
+	if len(motoristas) == 0 {
+		fmt.Println("Nenhum motorista encontrado neste itinerário.")
+		return
+	}
+
+	escolhido := motoristas[0]
+	if len(motoristas) > 1 {
+		fmt.Println("\nSelecione o motorista deste itinerário:")
+		for i, m := range motoristas {
+			fmt.Printf("[%d] Motorista: %s | Trecho: %s\n", i+1, rotuloUsuario(m.id, m.pubKey), m.rota)
+		}
+		fmt.Print("Escolha o motorista (ou 0 para cancelar): ")
+		escStr, _ := in.ReadString('\n')
+		esc, err := strconv.Atoi(strings.TrimSpace(escStr))
+		if err != nil || esc < 1 || esc > len(motoristas) {
+			return
+		}
+		escolhido = motoristas[esc-1]
+	} else {
+		fmt.Printf("Motorista selecionado automaticamente: %s\n", rotuloUsuario(escolhido.id, escolhido.pubKey))
+	}
 
 	if op == "1" {
 		fmt.Print("Nota (1-5): ")
@@ -425,8 +550,8 @@ func registrarReputacao(conn net.Conn, in, out *bufio.Reader, carteira cripto.Pa
 		com, _ := in.ReadString('\n')
 
 		tx, err := assinarTx(conn, out, carteira, blockchain.TxAvaliar, blockchain.PayloadAvaliar{
-			ItinerarioID: strings.TrimSpace(itinID),
-			AlvoPubKey:   strings.TrimSpace(alvo),
+			ItinerarioID: itin.ItinerarioID,
+			AlvoPubKey:   escolhido.pubKey,
 			Nota:         nota,
 			Comentario:   strings.TrimSpace(com),
 		})
@@ -447,8 +572,8 @@ func registrarReputacao(conn net.Conn, in, out *bufio.Reader, carteira cripto.Pa
 	desc, _ := in.ReadString('\n')
 
 	tx, err := assinarTx(conn, out, carteira, blockchain.TxRegistrarOcorrencia, blockchain.PayloadRegistrarOcorrencia{
-		ItinerarioID: strings.TrimSpace(itinID),
-		AlvoPubKey:   strings.TrimSpace(alvo),
+		ItinerarioID: itin.ItinerarioID,
+		AlvoPubKey:   escolhido.pubKey,
 		Tipo:         tipoOc,
 		Descricao:    strings.TrimSpace(desc),
 	})
@@ -460,19 +585,22 @@ func registrarReputacao(conn net.Conn, in, out *bufio.Reader, carteira cripto.Pa
 	fmt.Println(res.Msg)
 }
 
-func menuAuditoria(conn net.Conn, in, out *bufio.Reader) {
-	fmt.Println("[1] Auditar Itinerário")
-	fmt.Println("[2] Consultar Reputação de Usuário (PubKey)")
-	fmt.Println("[3] Inspecionar Cadeia de Blocos")
+func menuAuditoria(conn net.Conn, in, out *bufio.Reader, minhaPubKey string) {
+	fmt.Println("[1] Auditar um dos meus Itinerários")
+	fmt.Println("[2] Consultar Minha Reputação")
+	fmt.Println("[3] Consultar Reputação de Motorista das minhas viagens")
+	fmt.Println("[4] Inspecionar Cadeia de Blocos")
 	fmt.Print("Opção: ")
 	op, _ := in.ReadString('\n')
 	op = strings.TrimSpace(op)
 
 	switch op {
 	case "1":
-		fmt.Print("ID do Itinerário: ")
-		id, _ := in.ReadString('\n')
-		res, err := enviarRequisicao(conn, out, "AUDITARITINERARIO", map[string]string{"itinerarioid": strings.TrimSpace(id)})
+		itin, ok := selecionarItinerario(conn, in, out, minhaPubKey, "", "AUDITAR ITINERÁRIO")
+		if !ok {
+			return
+		}
+		res, err := enviarRequisicao(conn, out, "AUDITAR_ITINERARIO", map[string]string{"itinerario_id": itin.ItinerarioID})
 		if err != nil || !res.Ok {
 			fmt.Printf("Erro: %v %s\n", err, res.Msg)
 			return
@@ -480,24 +608,15 @@ func menuAuditoria(conn net.Conn, in, out *bufio.Reader) {
 		b, _ := json.MarshalIndent(res.Res, "", "  ")
 		fmt.Println(string(b))
 	case "2":
-		fmt.Print("PubKey do usuário: ")
-		pub, _ := in.ReadString('\n')
-		res, err := enviarRequisicao(conn, out, "REPUTACAO", map[string]string{"pubkey": strings.TrimSpace(pub)})
-		if err != nil || !res.Ok {
-			fmt.Printf("Erro: %v %s\n", err, res.Msg)
-			return
-		}
-		var regs []blockchain.RegistroReputacao
-		_ = json.Unmarshal(res.Res, &regs)
-		if len(regs) == 0 {
-			fmt.Println("Nenhum registro de reputação.")
-			return
-		}
-		for _, r := range regs {
-			fmt.Printf("• [%s] Itin: %s | Nota: %d | Desc: %s\n", r.Tipo, r.ItinerarioID, r.Nota, r.Descricao)
-		}
+		exibirReputacao(conn, out, minhaPubKey)
 	case "3":
-		res, err := enviarRequisicao(conn, out, "AUDITARCADEIA", map[string]string{})
+		itin, ok := selecionarItinerario(conn, in, out, minhaPubKey, "", "ESCOLHA A VIAGEM DO MOTORISTA")
+		if !ok || len(itin.Trechos) == 0 {
+			return
+		}
+		exibirReputacao(conn, out, itin.Trechos[0].MotoristaPubKey)
+	case "4":
+		res, err := enviarRequisicao(conn, out, "AUDITAR_CADEIA", map[string]string{})
 		if err != nil || !res.Ok {
 			fmt.Printf("Erro: %v %s\n", err, res.Msg)
 			return
@@ -509,5 +628,22 @@ func menuAuditoria(conn net.Conn, in, out *bufio.Reader) {
 			fmt.Printf("Bloco #%d | TXs: %d | Assinaturas: %d | Hash: %s...\n",
 				bl.Indice, len(bl.Transacoes), len(bl.Assinaturas), bl.HashBloco[:min(16, len(bl.HashBloco))])
 		}
+	}
+}
+
+func exibirReputacao(conn net.Conn, out *bufio.Reader, pubKey string) {
+	res, err := enviarRequisicao(conn, out, "REPUTACAO", map[string]string{"pubkey": pubKey})
+	if err != nil || !res.Ok {
+		fmt.Printf("Erro: %v %s\n", err, res.Msg)
+		return
+	}
+	var regs []blockchain.RegistroReputacao
+	_ = json.Unmarshal(res.Res, &regs)
+	if len(regs) == 0 {
+		fmt.Println("Nenhum registro de reputação.")
+		return
+	}
+	for _, r := range regs {
+		fmt.Printf("• [%s] Itin: %s | Nota: %d | Desc: %s\n", r.Tipo, r.ItinerarioID, r.Nota, r.Descricao)
 	}
 }

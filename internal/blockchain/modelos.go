@@ -117,6 +117,7 @@ type PayloadEmitirCredito struct {
 type TrechoEscrow struct {
 	EmpresaID       string `json:"empresaid"`
 	CaronaID        string `json:"caronaid"`
+	MotoristaID     string `json:"motoristaid,omitempty"`
 	MotoristaPubKey string `json:"motoristapubkey"`
 	Origem          string `json:"origem"`
 	Destino         string `json:"destino"`
@@ -125,7 +126,8 @@ type TrechoEscrow struct {
 
 type PayloadReservarEscrow struct {
 	ItinerarioID string         `json:"itinerarioid"`
-	DataPartida  int64          `json:"datapartida"` //Unix timestamp em segundos
+	PassageiroID string         `json:"passageiroid,omitempty"`
+	DataPartida  int64          `json:"datapartida"` // Unix timestamp em segundos
 	Trechos      []TrechoEscrow `json:"trechos"`
 }
 
@@ -204,6 +206,7 @@ type Conta struct {
 
 type ItinerarioLedger struct {
 	ItinerarioID     string           `json:"itinerarioid"`
+	PassageiroID     string           `json:"passageiroid,omitempty"`
 	PassageiroPubKey string           `json:"passageiropubkey"`
 	DataPartida      int64            `json:"datapartida"`
 	Trechos          []TrechoEscrow   `json:"trechos"`
