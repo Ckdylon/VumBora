@@ -7,7 +7,7 @@ O sistema evoluiu em três marcos arquiteturais:
 2. **Problema 2 (Consórcio Federado P2P):** eliminação do servidor central por meio de empresas regionais autônomas (`EMP_A`, `EMP_B`, `EMP_C`) cooperando via API REST, busca federada multi-salto (BFS), protocolo *Two-Phase Commit* (2PC) com coordenador transiente, Relógios Lógicos de Lamport, prevenção de *deadlock* por ordenação canônica, *leases* com TTL de 3 s e persistência atômica em disco.
 3. **Problema 3 (Integração com Blockchain Permissionada Nativa):** inclusão de um livro-razão distribuído (*ledger*) 100% em Go, sem servidor central nem banco de dados compartilhado, responsável pela moeda digital (*token*), bloqueio de créditos em *escrow*, repasse atômico a múltiplos motoristas de empresas distintas, aplicação determinística de regras de cancelamento pela rede, histórico público e imutável de reputação vinculado ao usuário e auditoria independente.
 
-Todo o estado compartilhado em memória — tanto de caronas (`monitorCaronas`) quanto do livro-razão (`monitorLedger`) — segue estritamente o modelo **CSP (*Communicating Sequential Processes*)**, isolado em goroutines monitoras acessadas exclusivamente por canais Go tipados, sem uso de `sync.Mutex`.
+Todo o estado compartilhado em memória, tanto de caronas (`monitorCaronas`) quanto do livro-razão (`monitorLedger`), segue estritamente o modelo **CSP (*Communicating Sequential Processes*)**, isolado em goroutines monitoras acessadas exclusivamente por canais Go tipados, sem uso de `sync.Mutex`.
 
 ---
 
