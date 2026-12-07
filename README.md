@@ -220,17 +220,17 @@ Cada computador executa exatamente 1 contêiner de empresa, apontando para os IP
 
 - **Máquina 1 (`EMP_A`):**
 ```bash
-URL_EMP_B=[http://172.16.10.12:8091](http://172.16.10.12:8091) URL_EMP_C=[http://172.16.10.13:8101](http://172.16.10.13:8101) docker compose up --build -d empresa-a
+URL_EMP_B="http://172.16.10.12:8091" URL_EMP_C="http://172.16.10.13:8101" docker compose up --build -d empresa-a
 ```
 
 - **Máquina 2 (`EMP_B`):**
 ```bash
-URL_EMP_A=[http://172.16.10.11:8081](http://172.16.10.11:8081) URL_EMP_C=[http://172.16.10.13:8101](http://172.16.10.13:8101) docker compose up --build -d empresa-b
+URL_EMP_A="http://172.16.10.11:8081" URL_EMP_C="http://172.16.10.13:8101" docker compose up --build -d empresa-b
 ```
 
 - **Máquina 3 (`EMP_C`):**
 ```bash
-URL_EMP_A=[http://172.16.10.11:8081](http://172.16.10.11:8081) URL_EMP_B=[http://172.16.10.12:8091](http://172.16.10.12:8091) docker compose up --build -d empresa-c
+URL_EMP_A="http://172.16.10.11:8081" URL_EMP_B="http://172.16.10.12:8091" docker compose up --build -d empresa-c
 ```
 
 **3. Conecte os clientes apontando para o IP da respectiva empresa:**
