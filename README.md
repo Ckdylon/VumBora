@@ -205,9 +205,6 @@ go run ./cmd/passageiro localhost:8090
 go run ./cmd/motorista localhost:8100
 go run ./cmd/passageiro localhost:8100
 ```
-
-> **Atenção ao conectar clientes de outra máquina na rede:** informe o IP real da máquina que hospeda o contêiner em vez de `localhost` (ex.: `go run ./cmd/passageiro 172.16.10.11:8080`).
-
 ---
 
 ### Modo 2: Laboratório Distribuído (3 Computadores Físicos)
